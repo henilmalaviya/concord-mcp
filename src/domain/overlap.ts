@@ -83,7 +83,10 @@ export function normalizePath(file: string): string {
 /** How declared paths are compared. `platform` picks case sensitivity: on
  * win32 and darwin, paths that differ only in case name the same file. Without
  * a platform, paths compare case-sensitively. `pathsFromCheckout` maps
- * normalized absolute paths to their checkout-relative form, for root claims. */
+ * normalized absolute paths to their checkout-relative form, so a claim written
+ * `src/app.ts` and an edit path written `/repo/src/app.ts` name the same file:
+ * harnesses hand the edit guard absolute paths, while claims are usually
+ * declared relative to the repository. */
 export interface OverlapPathOptions {
   readonly platform?: NodeJS.Platform | undefined;
   readonly pathsFromCheckout?: ReadonlyMap<string, string> | undefined;
@@ -109,6 +112,37 @@ export function pathKey(file: string, platform?: NodeJS.Platform): string {
   return foldCase(normalizePath(file), platform);
 }
 
+/** The checkout-relative form of an already-normalized path, so absolute and
+ * repo-relative spellings of one file compare equal. A path the map does not
+ * carry (already relative, or outside the checkout) is returned unchanged. */
+function checkoutForm(normalized: string, options: OverlapPathOptions): string {
+  if (!isAbsolute(normalized)) return normalized;
+  return options.pathsFromCheckout?.get(normalized) ?? normalized;
+}
+
+/** The key a declared path is compared by once its checkout-relative form is
+ * known: `pathKey` of the form `pathsFromCheckout` supplies, so `src/app.ts`
+ * and `/repo/src/app.ts` collide. */
+export function comparisonKey(file: string, options: OverlapPathOptions = {}): string {
+  return foldCase(checkoutForm(normalizePath(file), options), options.platform);
+}
+
+/** Paths from `existing` that name one of the `candidate` comparison forms,
+ * reported as `existing` spells them. */
+function sharedClaimPaths(
+  candidate: readonly string[],
+  existing: readonly ClaimEntry[],
+  platform: NodeJS.Platform | undefined,
+): string[] {
+  const wanted = new Set(candidate.map((path) => foldCase(path, platform)));
+  const shared = new Set(
+    existing
+      .filter((entry) => wanted.has(foldCase(entry.canonical, platform)))
+      .map((entry) => entry.display),
+  );
+  return [...shared].sort((x, y) => x.localeCompare(y));
+}
+
 /** Paths from `existing` that name one of the `candidate` paths, compared by
  * case-folded key and reported as `existing` spells them. Both must be
  * normalized. */
@@ -129,13 +163,38 @@ export function isRootClaim(entry: string): boolean {
   return entry.trim() !== '' && normalizePath(entry) === '';
 }
 
-function normalizeClaimEntry(entry: string): string {
-  return isRootClaim(entry) ? '.' : normalizePath(entry);
+/** A declared entry in the form two claims are compared in, with root claims
+ * kept as `.` and an absolute entry resolved to its checkout-relative form. */
+function normalizeClaimEntry(entry: string, options: OverlapPathOptions): string {
+  return isRootClaim(entry) ? '.' : checkoutForm(normalizePath(entry), options);
+}
+
+/** A declared entry in both forms a message and a comparison need: the form it
+ * is compared in, and the way its claim spells it, so a reason quotes the path
+ * the claim declared while the comparison still matches across spellings. */
+interface ClaimEntry {
+  readonly canonical: string;
+  readonly display: string;
+}
+
+/** Declared entries in both forms, de-duplicated by comparison form. Blank
+ * entries, and absolute entries that resolve to the checkout root, are
+ * dropped, as before. */
+function claimEntryList(declared: readonly string[], options: OverlapPathOptions): ClaimEntry[] {
+  const seen = new Set<string>();
+  const entries: ClaimEntry[] = [];
+  for (const entry of declared) {
+    const canonical = normalizeClaimEntry(entry, options);
+    if (canonical === '' || seen.has(canonical)) continue;
+    seen.add(canonical);
+    entries.push({ canonical, display: isRootClaim(entry) ? '.' : normalizePath(entry) });
+  }
+  return entries;
 }
 
 /** Declared entries normalized for comparison, with root claims kept as `.`. */
-function claimEntries(declared: readonly string[]): string[] {
-  return declared.map(normalizeClaimEntry).filter((entry) => entry !== '');
+function claimEntries(declared: readonly string[], options: OverlapPathOptions): string[] {
+  return claimEntryList(declared, options).map((entry) => entry.canonical);
 }
 
 /** True when `outer` is a strict ancestor directory of `inner`. Both must be
@@ -175,15 +234,15 @@ function containedPairs(
   b: readonly string[],
   options: OverlapPathOptions,
 ): string[] {
-  const left = [...new Set(claimEntries(a))];
-  const right = [...new Set(claimEntries(b))];
+  const left = claimEntryList(a, options);
+  const right = claimEntryList(b, options);
   const pairs = new Set<string>();
   for (const x of left) {
     for (const y of right) {
-      if (containsPath(x, y, options)) {
-        pairs.add(`${x} -> ${y}`);
-      } else if (containsPath(y, x, options)) {
-        pairs.add(`${y} -> ${x}`);
+      if (containsPath(x.canonical, y.canonical, options)) {
+        pairs.add(`${x.display} -> ${y.display}`);
+      } else if (containsPath(y.canonical, x.canonical, options)) {
+        pairs.add(`${y.display} -> ${x.display}`);
       }
     }
   }
@@ -196,8 +255,8 @@ export function entryCoversFile(
   file: string,
   options: OverlapPathOptions = {},
 ): boolean {
-  const normalizedEntry = normalizeClaimEntry(entry);
-  const normalizedFile = normalizePath(file);
+  const normalizedEntry = normalizeClaimEntry(entry, options);
+  const normalizedFile = checkoutForm(normalizePath(file), options);
   return (
     normalizedEntry !== '' &&
     (foldCase(normalizedEntry, options.platform) === foldCase(normalizedFile, options.platform) ||
@@ -205,10 +264,10 @@ export function entryCoversFile(
   );
 }
 
-function directories(declared: readonly string[]): string[] {
+function directories(declared: readonly string[], options: OverlapPathOptions): string[] {
   return declared
-    .map((file) => normalizePath(file))
-    .filter((file) => file !== '')
+    .map((file) => normalizeClaimEntry(file, options))
+    .filter((file) => file !== '' && file !== '.')
     .map((file) => posix.dirname(file))
     .filter((dir) => dir !== '.' && dir !== '');
 }
@@ -239,9 +298,9 @@ function detailsFor(
 
   // Root claims normalize to `.` here (not `''`), so two whole-repo claims
   // collide as the same entry.
-  const sameFiles = sharedPaths(
-    claimEntries(candidate.expectedFiles),
-    claimEntries(existing.expectedFiles),
+  const sameFiles = sharedClaimPaths(
+    claimEntries(candidate.expectedFiles, options),
+    claimEntryList(existing.expectedFiles, options),
     options.platform,
   );
   if (sameFiles.length > 0) {
@@ -257,8 +316,8 @@ function detailsFor(
     kinds.push('same_file');
   } else {
     const sameDirs = sharedPaths(
-      directories(candidate.expectedFiles),
-      directories(existing.expectedFiles),
+      directories(candidate.expectedFiles, options),
+      directories(existing.expectedFiles, options),
       options.platform,
     );
     if (sameDirs.length > 0) {

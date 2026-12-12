@@ -76,6 +76,41 @@ describe('decidePreToolUse', () => {
     }
   });
 
+  it('blocks an absolute edit path against a repo-relative claim', () => {
+    const workspace = realpathSync.native(mkdtempSync(join(tmpdir(), 'concord-hook-relative-')));
+    try {
+      const context = openContext(workspace, { CONCORD_REPO_ROOT: workspace });
+      try {
+        // Clients hand the hook absolute paths; agents claim paths relative to
+        // the repository. Both spellings name the same file.
+        handleClaimWork(context.repos, {
+          task_id: 'OTHER',
+          title: 'Owns app',
+          expected_files: ['src/app.ts'],
+        });
+
+        const blocked = decidePreToolUse(
+          context.repos,
+          preToolUse(join(context.repoRoot, 'src', 'app.ts')),
+          'MINE',
+        );
+        expect(blocked.result).toBe('blocked');
+        expect(blocked.message).toContain('OTHER');
+
+        const sibling = decidePreToolUse(
+          context.repos,
+          preToolUse(join(context.repoRoot, 'src', 'other.ts')),
+          'MINE',
+        );
+        expect(sibling.result).toBe('clear');
+      } finally {
+        context.repos.db.close();
+      }
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
   it('checks edits in a linked worktree using the shared root claim', () => {
     const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'concord-hook-worktree-')));
     const primary = join(base, 'primary');

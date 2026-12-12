@@ -1,4 +1,8 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+
+import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 
 import { checkFileOverlaps, renderCheck } from '../../src/cli/commands/check.js';
 import { openDatabase } from '../../src/db/connection.js';
@@ -156,5 +160,75 @@ describe('concord check', () => {
 
   it('renders a usage hint when no files are given', () => {
     expect(renderCheck([], [])).toContain('Usage: concord check');
+  });
+});
+
+describe('concord check across absolute and repo-relative spellings', () => {
+  const base = realpathSync.native(mkdtempSync(join(tmpdir(), 'concord-check-paths-')));
+  const checkout = join(base, 'repo');
+  let repos: Repositories;
+
+  beforeEach(() => {
+    mkdirSync(join(checkout, 'src', 'app'), { recursive: true });
+    repos = { ...createRepositories(openDatabase(':memory:')), checkoutRoot: checkout };
+  });
+
+  afterAll(() => {
+    rmSync(base, { recursive: true, force: true });
+  });
+
+  it('flags a repo-relative claim when the edit path is absolute', () => {
+    handleClaimWork(repos, { task_id: 'T1', title: 'Owns app', expected_files: ['src/app.ts'] });
+
+    expect(checkFileOverlaps(repos, [join(checkout, 'src', 'app.ts')])).toEqual([
+      {
+        taskId: 'T1',
+        title: 'Owns app',
+        reasons: ['same file(s): src/app.ts'],
+        kinds: ['same_file'],
+      },
+    ]);
+  });
+
+  it('flags an absolute claim when the edit path is repo-relative', () => {
+    const claimed = join(checkout, 'src', 'app.ts');
+    handleClaimWork(repos, { task_id: 'T1', title: 'Owns app', expected_files: [claimed] });
+
+    expect(checkFileOverlaps(repos, ['src/app.ts'])).toEqual([
+      {
+        taskId: 'T1',
+        title: 'Owns app',
+        reasons: [`same file(s): ${claimed}`],
+        kinds: ['same_file'],
+      },
+    ]);
+  });
+
+  it('flags an absolute edit inside a repo-relative directory claim', () => {
+    handleClaimWork(repos, { task_id: 'T1', title: 'Owns app', expected_files: ['src/app/'] });
+
+    const overlaps = checkFileOverlaps(repos, [join(checkout, 'src', 'app', 'page.tsx')]);
+    expect(overlaps.map((overlap) => overlap.taskId)).toEqual(['T1']);
+  });
+
+  it('reports one collision when a call spells one file twice', () => {
+    handleClaimWork(repos, { task_id: 'T1', title: 'Owns app', expected_files: ['src/app.ts'] });
+
+    expect(checkFileOverlaps(repos, ['src/app.ts', join(checkout, 'src', 'app.ts')])).toHaveLength(
+      1,
+    );
+  });
+
+  it('keeps a same-named file outside the checkout clear', () => {
+    handleClaimWork(repos, { task_id: 'T1', title: 'Owns notes', expected_files: ['notes.md'] });
+
+    expect(checkFileOverlaps(repos, [join(`${checkout}-other`, 'notes.md')])).toEqual([]);
+  });
+
+  it('matches an absolute claim outside the checkout against the same file', () => {
+    const outside = join(`${checkout}-other`, 'notes.md');
+    handleClaimWork(repos, { task_id: 'T1', title: 'Owns notes', expected_files: [outside] });
+
+    expect(checkFileOverlaps(repos, [outside]).map((overlap) => overlap.taskId)).toEqual(['T1']);
   });
 });

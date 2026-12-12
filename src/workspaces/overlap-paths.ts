@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 
-import { isRootClaim, normalizePath } from '../domain/overlap.js';
+import { normalizePath } from '../domain/overlap.js';
 
 /** Follow symlinks in an absolute path, including for files yet to be created. */
 function resolveExistingParents(path: string): string {
@@ -22,15 +22,21 @@ function resolveExistingParents(path: string): string {
   }
 }
 
-/** For root claims, map normalized absolute paths to their paths from the
- * checkout. The original entries are still used for other comparisons and
- * in overlap messages. */
+/** For every normalized absolute path among `claims` (or `files` when given),
+ * its checkout-relative form, following symlinks in both the checkout root and
+ * the path itself so a worktree, a symlinked alias, and a file that does not
+ * exist yet all resolve. The checkout root maps to `''`. Undefined when the
+ * checkout root is unknown or no path is absolute.
+ *
+ * The edit guard needs this for every path, not only for root claims: a harness
+ * hands it absolute paths while claims are usually declared relative to the
+ * repository, and the two must compare equal. */
 export function resolvePathsFromCheckout(
   checkoutRoot: string | undefined,
   claims: readonly (readonly string[])[],
   files?: readonly string[],
 ): ReadonlyMap<string, string> | undefined {
-  if (checkoutRoot === undefined || !claims.some((entries) => entries.some(isRootClaim))) {
+  if (checkoutRoot === undefined) {
     return undefined;
   }
 

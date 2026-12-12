@@ -436,6 +436,27 @@ describe('detectOverlaps', () => {
     ]);
   });
 
+  it('matches absolute and repo-relative spellings of one file', () => {
+    const absolute = '/checkout/src/app.ts';
+    const pathsFromCheckout = new Map([[absolute, 'src/app.ts']]);
+    const relative = task({ taskId: 'REL', expectedFiles: ['src/app.ts'] });
+    const absoluteClaim = task({ taskId: 'ABS', expectedFiles: [absolute] });
+
+    expect(detectOverlaps(absoluteClaim, [relative], 0, { pathsFromCheckout })).toEqual([
+      { taskId: 'REL', title: 'REL', reasons: ['same file(s): src/app.ts'], kinds: ['same_file'] },
+    ]);
+    expect(detectOverlaps(relative, [absoluteClaim], 0, { pathsFromCheckout })).toEqual([
+      {
+        taskId: 'ABS',
+        title: 'ABS',
+        reasons: [`same file(s): ${absolute}`],
+        kinds: ['same_file'],
+      },
+    ]);
+    // Without the checkout mapping the two spellings cannot be told apart.
+    expect(detectOverlaps(relative, [absoluteClaim])).toEqual([]);
+  });
+
   it('scopes root claims to the repository in both directions', () => {
     const repoRoot = resolve('workspace');
     const rootClaim = task({ taskId: 'ROOT', expectedFiles: ['.'] });

@@ -1,9 +1,9 @@
 import type { Repositories } from '../../db/index.js';
 import {
   CLAIMED_STATUSES,
+  comparisonKey,
   entryCoversFile,
   normalizePath,
-  pathKey,
   type OverlapPathOptions,
   type OverlapWarning,
 } from '../../domain/overlap.js';
@@ -21,6 +21,12 @@ import { resolvePathsFromCheckout } from '../../workspaces/overlap-paths.js';
  * directories/modules/domains), this gate fires only for files claimed
  * directly or through a directory claim. Paths compare case-insensitively when
  * `options.platform` is win32 or darwin; callers pass `process.platform`.
+ *
+ * The files are compared in their checkout-relative form, so a harness that
+ * reports an absolute path (`/repo/src/app.ts`) still collides with a claim
+ * declared relative to the repository (`src/app.ts`). Without that, the gate
+ * misses every edit path a client hands over absolute, which is all of Claude
+ * Code's.
  */
 export function checkFileOverlaps(
   repos: Repositories,
@@ -29,33 +35,35 @@ export function checkFileOverlaps(
   options: Pick<OverlapPathOptions, 'platform'> = {},
 ): OverlapWarning[] {
   const { platform } = options;
-  const byKey = new Map<string, string>();
-  for (const file of files.map(normalizePath)) {
-    const key = pathKey(file, platform);
-    if (file !== '' && !byKey.has(key)) byKey.set(key, file);
-  }
-  const wanted = [...byKey.values()];
   const otherClaims = repos.tasks
     .list()
     .filter((task) => CLAIMED_STATUSES.has(task.status) && task.taskId !== selfTaskId);
-  const pathsFromCheckout = resolvePathsFromCheckout(
-    repos.checkoutRoot,
-    otherClaims.map((task) => task.expectedFiles),
-    wanted,
-  );
+  const pathsFromCheckout = resolvePathsFromCheckout(repos.checkoutRoot, [
+    files,
+    ...otherClaims.map((task) => task.expectedFiles),
+  ]);
+  const compareOptions = { platform, pathsFromCheckout };
+
+  // Reported as the caller spelled them, de-duplicated by the key they compare
+  // by, so `src/app.ts` and `/repo/src/app.ts` in one call report once.
+  const byKey = new Map<string, string>();
+  for (const file of files.map(normalizePath)) {
+    if (file === '') continue;
+    const key = comparisonKey(file, compareOptions);
+    if (!byKey.has(key)) byKey.set(key, file);
+  }
+  const wanted = [...byKey.values()];
 
   const warnings: OverlapWarning[] = [];
   for (const task of otherClaims) {
     const shared = task.expectedFiles
       .map(normalizePath)
-      .filter((entry) => entry !== '' && byKey.has(pathKey(entry, platform)));
-    const sharedKeys = new Set(shared.map((entry) => pathKey(entry, platform)));
+      .filter((entry) => entry !== '' && byKey.has(comparisonKey(entry, compareOptions)));
+    const sharedKeys = new Set(shared.map((entry) => comparisonKey(entry, compareOptions)));
     const covered = wanted.filter(
       (file) =>
-        !sharedKeys.has(pathKey(file, platform)) &&
-        task.expectedFiles.some((entry) =>
-          entryCoversFile(entry, file, { platform, pathsFromCheckout }),
-        ),
+        !sharedKeys.has(comparisonKey(file, compareOptions)) &&
+        task.expectedFiles.some((entry) => entryCoversFile(entry, file, compareOptions)),
     );
     const reasons: string[] = [];
     if (shared.length > 0) {
